@@ -197,3 +197,95 @@ def test_quant_lightning_indexer_queued_lifetimes(case):
         torch.empty(1 << 20, dtype=torch.uint8, device=args[0].device).fill_(0xA5)
     for result in results:
         assert_indexer_accuracy(result, expected)
+
+
+def candidate_inputs(heads, ratio):
+    # 2049 complete blocks: the source must prune one. Reverse the score order
+    # in the consumer so ignoring the candidate mask changes its selected set.
+    length = 2049 * 8
+    pages = (length + 31) // 32
+    args = (
+        torch.ones(1, heads, 128, dtype=torch.int8),
+        torch.ones(pages, 32, 1, 128, dtype=torch.int8),
+        torch.ones(1, heads, dtype=torch.float16),
+        torch.full((1, heads), 1 / (128 * heads), dtype=torch.float16),
+    )
+    blocks = torch.arange(pages * 4, device="cpu", dtype=torch.float32)
+    scales = tuple(
+        scores.clamp_min(0.5).repeat_interleave(8).view(pages, 32, 1).to(args[2])
+        for scores in (2048 - blocks, blocks)
+    )
+    common = dict(
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        seqused_k=torch.tensor([length], dtype=torch.int32),
+        cmp_residual_k=None if ratio == 1 else torch.tensor([1], dtype=torch.int32),
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=ratio,
+    )
+    return args, scales, common, torch.arange(pages, dtype=torch.int32).view(1, -1)
+
+
+@pytest.mark.parametrize("heads,ratio", [(32, 1), (64, 2)])
+def test_int8_candidate_pruning_and_replay(heads, ratio):
+    from sgl_kernel_npu.operators.indexer import (
+        quant_lightning_indexer,
+        quant_lightning_indexer_metadata,
+    )
+    from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+    from sgl_kernel_npu.operators.utils.generation import get_soc_family
+
+    from tests.python.utils.common import get_test_impls
+
+    if not detect_cann_version().startswith("9.2.") or get_soc_family() != 250:
+        pytest.skip("Candidate modes require A3 with CANN 9.2")
+    if get_skip_acc_check():
+        pytest.skip("Candidate pruning and graph replay require accuracy checks")
+    impl, _ = get_test_impls()
+    args, (descending, ascending), common, table = candidate_inputs(heads, ratio)
+
+    def select():
+        metadata = quant_lightning_indexer_metadata(
+            heads, 1, 128, 512, 2, batch_size=1, impl=impl, **common
+        )
+        kw = dict(common, block_table=table, metadata=metadata, impl=impl)
+        source, _, blocks = quant_lightning_indexer(
+            *args, descending, 512, 2, candidate_mode=1, **kw
+        )
+        selected, _, _ = quant_lightning_indexer(
+            *args,
+            ascending,
+            512,
+            2,
+            candidate_mode=2,
+            candidate_topk_index=blocks,
+            **kw,
+        )
+        ordinary, _, _ = quant_lightning_indexer(
+            *args, ascending, 512, 2, candidate_mode=3, **kw
+        )
+        return source, blocks, selected, ordinary
+
+    def sorted_ids(tensor):
+        return tensor.cpu().flatten().sort().values.tolist()
+
+    source, blocks, selected, ordinary = select()
+    assert sorted_ids(source) == list(range(512))
+    # The final visible block is pinned even though it has the lowest score.
+    assert sorted_ids(blocks) == [*range(2047), 2048]
+    assert sorted_ids(selected) == [
+        *range(1984 * 8, 2047 * 8),
+        *range(2048 * 8, 2049 * 8),
+    ]
+    assert sorted_ids(ordinary) == list(range(1985 * 8, 2049 * 8))
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        _, blocks, selected, ordinary = select()
+    common["seqused_k"].sub_(8)
+    graph.replay()
+    assert sorted_ids(blocks) == list(range(2048))
+    assert (
+        sorted_ids(selected) == sorted_ids(ordinary) == list(range(1984 * 8, 2048 * 8))
+    )

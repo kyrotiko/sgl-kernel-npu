@@ -13,7 +13,11 @@
 ```python
 from sgl_kernel_npu.operators.indexer import quant_lightning_indexer
 
-def quant_lightning_indexer(q, k, weights, q_scale, k_scale, topk, quant_mode, *, impl='auto', **kwargs):
+def quant_lightning_indexer(
+    q, k, weights, q_scale, k_scale, topk, quant_mode, *,
+    candidate_mode=None, candidate_topk_index=None, candidate_topk_blocks=2048,
+    candidate_block_size=8, impl="auto", **kwargs,
+):
     ...
 ```
 
@@ -30,12 +34,16 @@ def quant_lightning_indexer(q, k, weights, q_scale, k_scale, topk, quant_mode, *
 | 参数 | 类型 | 默认值 | 约束 |
 | --- | --- | --- | --- |
 | q | Tensor | 必填 | [T,H,D] TND or [B,S,H,D] BSND; NPU in production |
-| k | Tensor / int | 必填 | Indexer: paged [pages,page_size,1,D]; MoE: requested expert count |
-| weights | Tensor | 必填 | [T,H], indexer head weights |
-| q_scale | Tensor | 必填 | [T,H], query dequantization scales |
-| k_scale | Tensor | 必填 | [pages,page_size,1,1], key scales |
-| topk | int | 必填 | Requested number of logical compressed keys |
-| quant_mode | int / str | 必填 | Indexer 1=FP8, 2=INT8; packed KV None selects SDK format |
+| k | Tensor | 必填 | 分页 key，[pages,page_size,1,D] |
+| weights | Tensor | 必填 | [T,H]，每个查询头的权重 |
+| q_scale | Tensor | 必填 | [T,H]，查询反量化系数 |
+| k_scale | Tensor | 必填 | INT8 逐行反量化系数，[pages,page_size,1] |
+| topk | int | 必填 | 选择的逻辑压缩 key 数，INT8 取值 1..2048 |
+| quant_mode | int | 必填 | 1=FP8，2=INT8 |
+| candidate_mode | int / None | None | 1 生成候选块，2 消费候选块，3 普通 Top-K。None 保留原二元组返回值。 |
+| candidate_topk_index | Tensor / None | None | 仅模式 2 必填。模式 1 输出的连续 int32 逻辑块号 [T,1,2048]，与 q 同设备。 |
+| candidate_topk_blocks | int | 2048 | 每个查询的候选块槽数，固定为 2048。 |
+| candidate_block_size | int | 8 | 每个候选块包含的逻辑 key 位置数，固定为 8，与页大小无关。 |
 | impl | str | 'auto' | Registered implementation; auto selects the SDK path; never falls back to torch_native. |
 
 ### 关键字参数
@@ -56,11 +64,14 @@ def quant_lightning_indexer(q, k, weights, q_scale, k_scale, topk, quant_mode, *
 | 名称 | 类型 | 约束 |
 | --- | --- | --- |
 | indices | int32 Tensor | [T,1,topk] logical compressed-key positions, -1 padding. |
-| values | FP32 Tensor | Optional selected scores; empty when return_value=0. |
+| values | Tensor | 可选分数；return_value=0 时返回空 FP32 张量。 |
+| candidate_blocks | int32 Tensor | 仅显式指定模式时返回第三项。模式 1 返回 [T,1,2048] 逻辑块号，空槽填 -1；模式 2 和 3 返回空张量。 |
 
 ## cann_ops_transformers_cann920
 
-CANN 9.2.x 和 9.3.x 均调用随包的 DSV4 绑定。旧 ABI 独立注册为 `CANN 9.1`。显式指定与当前 SDK 不符的实现会在执行前报错。
+arch22 + CANN 9.2.x 使用同一套随包的 [experimental 算子](https://gitcode.com/cann/ops-transformer/tree/53f5c56996be158b52579d9cdd484b54a38dfb64/experimental/attention) 进行计算和元数据生成。按需构建 wheel 时须包含 `ops_transformer`。arch35 和 CANN 9.3.x 仍使用已发布的 DSV4 绑定，CANN 9.1 沿用独立 ABI。
+
+显式模式要求 A3 + CANN 9.2.x、INT8 Q/K、FP16 scale 和权重、32 或 64 个查询头、1 个 key 头、D=128、`return_value=0`。三种模式均使用匹配的[元数据](quant_lightning_indexer_metadata.md)。模式 1 按块内 token 最高分选择候选块，始终保留最后一个可见块。模式 2 优先选择候选块内的 token；若其可见 token 数不足 `topk`，其他可见位置可能补足结果。模式 3 不进行候选块筛选。逻辑块号不是物理页号。
 
 ## ops_transformers_cann910
 
@@ -75,18 +86,26 @@ Source: [ops-transformer experimental](https://gitcode.com/cann/ops-transformer/
 ```python
 import torch
 import torch_npu
-from sgl_kernel_npu.operators.indexer import quant_lightning_indexer
+from sgl_kernel_npu.operators.indexer import (
+    quant_lightning_indexer, quant_lightning_indexer_metadata,
+)
 
-q = torch.ones(1, 2, 128, device="npu", dtype=torch.int8)
+q = torch.ones(1, 32, 128, device="npu", dtype=torch.int8)
 k = torch.ones(1, 128, 1, 128, device="npu", dtype=torch.int8)
-w = torch.ones(1, 2, device="npu", dtype=torch.float16)
-qs = torch.ones(1, 2, device="npu", dtype=torch.float16)
-ks = torch.ones(1, 128, 1, 1, device="npu", dtype=torch.float16)
+w = torch.ones(1, 32, device="npu", dtype=torch.float16)
+qs = torch.ones_like(w)
+ks = torch.ones(1, 128, 1, device="npu", dtype=torch.float16)
 i32 = lambda values: torch.tensor(values, device="npu", dtype=torch.int32)
-kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([1]),
-          cmp_residual_k=i32([0]), block_table=i32([[0]]),
-          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=4)
-indices, values = quant_lightning_indexer(q, k, w, qs, ks, 1, 2, impl="torch_native", **kw)
+kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([96]), cmp_residual_k=i32([1]),
+          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=2)
+meta = quant_lightning_indexer_metadata(32, 1, 128, 64, 2, **kw)
+kw.update(metadata=meta, block_table=i32([[0]]))
+args = (q, k, w, qs, ks, 64, 2)
+indices, values = quant_lightning_indexer(*args, **kw)
+_, _, blocks = quant_lightning_indexer(*args, candidate_mode=1, **kw)
+selected, _, _ = quant_lightning_indexer(
+    *args, candidate_mode=2, candidate_topk_index=blocks, **kw
+)
 ```
 
 先构建安装当前 wheel 并初始化 SDK。上例只演示接口，不能替代 NPU 精度、性能或端到端验证。

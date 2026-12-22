@@ -1,6 +1,33 @@
-"""Metadata helpers and input checks for indexers."""
+"""Bindings, metadata helpers and input checks for indexers."""
+
+from functools import lru_cache
 
 import torch
+
+from ..utils.generation import Generation, get_hardware, get_soc_family
+
+
+@lru_cache(maxsize=2)
+def quant_indexer_ops(cann_version, *, candidates):
+    """Select compute and metadata from the same bundled QLI V2 provider."""
+    if not cann_version.startswith(("9.2.", "9.3.")):
+        raise RuntimeError(
+            f"This implementation requires CANN 9.2.x or 9.3.x, got {cann_version}"
+        )
+    experimental = (
+        cann_version.startswith("9.2.")
+        and get_hardware().generation == Generation.ARCH22
+    )
+    if candidates and (not experimental or get_soc_family() != 250):
+        raise RuntimeError("candidate_mode requires A3 and CANN 9.2.x")
+    if experimental:
+        # The arch22 wheel has one QLI registration, including the legacy pair.
+        from ..._third_party.sgl_ops_transformer_experimental import ops  # noqa: F401
+
+        return torch.ops.cann_ops_transformer
+    from ..._third_party.sgl_ops_transformer_dsv4 import ops
+
+    return ops
 
 
 def build_qblock_mappings(

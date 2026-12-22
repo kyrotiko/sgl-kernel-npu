@@ -3,8 +3,6 @@
   "name": "sgl_ops_transformer_dsv4",
   "ops": {
     "arch22": [
-      "quant_lightning_indexer_v2",
-      "quant_lightning_indexer_v2_metadata",
       "mhc_pre_sinkhorn",
       "mhc_post",
       "inplace_partial_rotary_mul"
@@ -41,7 +39,7 @@
       "--vendor_name={vendor_name}"
     ]
   ],
-  "has_aicpu": true,
+  "has_aicpu": {"arch22": false, "arch35": true},
   "license": "LICENSE",
   "builder": "ops_transformer"
 }

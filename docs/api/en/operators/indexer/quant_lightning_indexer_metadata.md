@@ -21,7 +21,7 @@ def quant_lightning_indexer_metadata(num_heads_q, num_heads_k, head_dim, topk, q
 
 ## Description
 
-Use the same implementation and lengths as quant_lightning_indexer. Metadata is not interchangeable between ABIs.
+On A3 with CANN 9.2, all three INT8 candidate modes use this same API. Match the head counts, `topk`, `quant_mode=2`, lengths, layouts, mask and compression ratio of the compute call. Do not pass candidate controls or the page table to metadata. Rebuild the schedule when the lengths change; never reuse it across implementations.
 
 Prepare indexer scheduling from head geometry, Top-K, quantization mode and per-request lengths. Reference metadata is a parameter descriptor, not a byte-level tiling oracle.
 
@@ -42,12 +42,10 @@ Prepare indexer scheduling from head geometry, Top-K, quantization mode and per-
 | --- | --- | --- |
 | cu_seqlens_q | int32 Tensor | [B+1] cumulative query offsets, required by the reference. |
 | seqused_k / cmp_residual_k | int32 Tensor | [B] compressed key lengths / uncompressed residual lengths. |
-| block_table | int32 Tensor | [B,max_pages] paged key mapping. |
-| metadata | Tensor / ReferenceMetadata / None | Matching metadata implementation only. |
-| layout_q / layout_k | str | Reference defaults TND / PA_BBND. |
-| mask_mode / cmp_ratio | int | Reference defaults causal 3 / compression ratio 4. |
-| return_value | int | Default 0 produces empty values; nonzero score output is unsupported on CANN 9.1. |
-| seqused_q / cu_seqlens_k / output_idx_offset / max_seqlen_q | optional vendor arguments | CANN 9.1 accepts query lengths as an alternative to cumulative offsets; non-null key offsets/output offsets are rejected. |
+| batch_size | int | Optional request count on CANN 9.2.x and 9.3.x. |
+| layout_q / layout_k | str | Use TND / PA_BBND for packed queries and paged INT8 keys. |
+| mask_mode / cmp_ratio | int | For causal masking (3), supply cmp_residual_k when cmp_ratio is not 1. |
+| seqused_q / cu_seqlens_k / max_seqlen_q / max_seqlen_k | optional vendor arguments | CANN 9.1 accepts query lengths as an alternative to cumulative offsets; non-null key offsets are rejected. |
 
 ## Return value
 
@@ -57,7 +55,7 @@ Prepare indexer scheduling from head geometry, Top-K, quantization mode and per-
 
 ## cann_ops_transformers_cann920
 
-On CANN 9.2.x and 9.3.x, the bundled DSV4 binding returns 1024 int32 entries. The old ABI is registered separately as `CANN 9.1`. An explicit implementation inconsistent with the initialized SDK is rejected before execution.
+Returns 1024 contiguous int32 entries. The CANN 9.2.x arch22 wheel builds [QuantLightningIndexerV2Metadata](https://gitcode.com/cann/ops-transformer/tree/53f5c56996be158b52579d9cdd484b54a38dfb64/experimental/attention/quant_lightning_indexer_v2_metadata) with the experimental indexers in `ops_transformer`. Arch35 and CANN 9.3.x retain the released DSV4 provider.
 
 ## ops_transformers_cann910
 
@@ -74,16 +72,10 @@ import torch
 import torch_npu
 from sgl_kernel_npu.operators.indexer import quant_lightning_indexer_metadata
 
-q = torch.ones(1, 2, 128, device="npu", dtype=torch.int8)
-k = torch.ones(1, 128, 1, 128, device="npu", dtype=torch.int8)
-w = torch.ones(1, 2, device="npu", dtype=torch.float16)
-qs = torch.ones(1, 2, device="npu", dtype=torch.float16)
-ks = torch.ones(1, 128, 1, 1, device="npu", dtype=torch.float16)
 i32 = lambda values: torch.tensor(values, device="npu", dtype=torch.int32)
-kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([1]),
-          cmp_residual_k=i32([0]), block_table=i32([[0]]),
-          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=4)
-metadata = quant_lightning_indexer_metadata(2, 1, 128, 1, 2, impl="torch_native", **kw)
+kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([96]), cmp_residual_k=i32([1]),
+          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=2)
+metadata = quant_lightning_indexer_metadata(32, 1, 128, 64, 2, batch_size=1, **kw)
 ```
 
 Build/install the current wheel and initialize the SDK first. The example demonstrates the API; it does not establish NPU accuracy, performance or model inference.

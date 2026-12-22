@@ -21,7 +21,7 @@ def quant_lightning_indexer_metadata(num_heads_q, num_heads_k, head_dim, topk, q
 
 ## 说明
 
-与 quant_lightning_indexer 使用相同实现和长度；不同 ABI 的元数据不可混用。
+A3 + CANN 9.2 的三种 INT8 候选模式共用本接口。头数、`topk`、`quant_mode=2`、序列长度、布局、掩码和压缩比须与计算算子一致。候选参数和页表仅传给计算算子。长度变化后需重新生成调度信息，不同实现的元数据不可混用。
 
 根据头维度、Top-K、量化模式和请求长度生成调度信息。参考元数据是参数描述对象，不作为 tiling 字节精度基准。
 
@@ -42,12 +42,10 @@ def quant_lightning_indexer_metadata(num_heads_q, num_heads_k, head_dim, topk, q
 | --- | --- | --- |
 | cu_seqlens_q | int32 Tensor | [B+1] cumulative query offsets, required by the reference. |
 | seqused_k / cmp_residual_k | int32 Tensor | [B] compressed key lengths / uncompressed residual lengths. |
-| block_table | int32 Tensor | [B,max_pages] paged key mapping. |
-| metadata | Tensor / ReferenceMetadata / None | Matching metadata implementation only. |
-| layout_q / layout_k | str | Reference defaults TND / PA_BBND. |
-| mask_mode / cmp_ratio | int | Reference defaults causal 3 / compression ratio 4. |
-| return_value | int | Default 0 produces empty values; nonzero score output is 不支持 on CANN 9.1. |
-| seqused_q / cu_seqlens_k / output_idx_offset / max_seqlen_q | optional vendor arguments | CANN 9.1 accepts query lengths as an alternative to cumulative offsets; non-null key offsets/output offsets are rejected. |
+| batch_size | int | CANN 9.2.x 和 9.3.x 可选的请求数。 |
+| layout_q / layout_k | str | 打包查询和分页 INT8 key 使用 TND / PA_BBND。 |
+| mask_mode / cmp_ratio | int | 使用因果掩码（3）且 cmp_ratio 不为 1 时，必须传入 cmp_residual_k。 |
+| seqused_q / cu_seqlens_k / max_seqlen_q / max_seqlen_k | 可选厂商参数 | CANN 9.1 可用查询长度替代累积偏移，不接受非空的 key 偏移。 |
 
 ## 返回值
 
@@ -57,7 +55,7 @@ def quant_lightning_indexer_metadata(num_heads_q, num_heads_k, head_dim, topk, q
 
 ## cann_ops_transformers_cann920
 
-CANN 9.2.x 和 9.3.x 的随包 DSV4 绑定均返回 1024 个 int32 元素。旧 ABI 独立注册为 `CANN 9.1`。显式指定与当前 SDK 不符的实现会在执行前报错。
+返回 1024 个连续的 int32 元素。CANN 9.2.x 的 arch22 wheel 在 `ops_transformer` 中一同构建 [QuantLightningIndexerV2Metadata](https://gitcode.com/cann/ops-transformer/tree/53f5c56996be158b52579d9cdd484b54a38dfb64/experimental/attention/quant_lightning_indexer_v2_metadata) 和 experimental 索引算子。arch35 和 CANN 9.3.x 仍使用已发布的 DSV4 绑定。
 
 ## ops_transformers_cann910
 
@@ -74,16 +72,10 @@ import torch
 import torch_npu
 from sgl_kernel_npu.operators.indexer import quant_lightning_indexer_metadata
 
-q = torch.ones(1, 2, 128, device="npu", dtype=torch.int8)
-k = torch.ones(1, 128, 1, 128, device="npu", dtype=torch.int8)
-w = torch.ones(1, 2, device="npu", dtype=torch.float16)
-qs = torch.ones(1, 2, device="npu", dtype=torch.float16)
-ks = torch.ones(1, 128, 1, 1, device="npu", dtype=torch.float16)
 i32 = lambda values: torch.tensor(values, device="npu", dtype=torch.int32)
-kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([1]),
-          cmp_residual_k=i32([0]), block_table=i32([[0]]),
-          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=4)
-metadata = quant_lightning_indexer_metadata(2, 1, 128, 1, 2, impl="torch_native", **kw)
+kw = dict(cu_seqlens_q=i32([0, 1]), seqused_k=i32([96]), cmp_residual_k=i32([1]),
+          layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=2)
+metadata = quant_lightning_indexer_metadata(32, 1, 128, 64, 2, batch_size=1, **kw)
 ```
 
 先构建安装当前 wheel 并初始化 SDK。上例只演示接口，不能替代 NPU 精度、性能或端到端验证。
